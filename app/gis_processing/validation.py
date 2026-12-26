@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Set, List, Tuple, Optional
 from osgeo import ogr, osr
 import math
@@ -52,15 +54,13 @@ def validate_global_crs(ds: ogr.DataSource) -> bool:
 
 def get_all_points(geom: ogr.Geometry) -> List[Tuple[float, float]]:
     """Recursively extracts all vertex coordinates from a geometry object."""
-    points = []
-    geom_type = geom.GetGeometryType() & 0x000000ff
-    if geom_type in (ogr.wkbPoint, ogr.wkbMultiPoint, ogr.wkbLineString, ogr.wkbMultiLineString):
-        for i in range(geom.GetPointCount()): points.append(geom.GetPoint_2D(i))
-    elif geom_type in (ogr.wkbPolygon, ogr.wkbMultiPolygon):
-        for i in range(geom.GetGeometryCount()):
-            sub_geom = geom.GetGeometryRef(i)
-            if sub_geom: points.extend(get_all_points(sub_geom))
-    return points
+    if geom is None or geom.IsEmpty():
+        return []
+    if geom.GetGeometryCount():
+        return [point for i in range(geom.GetGeometryCount())
+                for point in get_all_points(geom.GetGeometryRef(i))]
+    return [geom.GetPoint_2D(i) for i in range(geom.GetPointCount())]
+
 
 def validate_geometry_vertices(geom: ogr.Geometry) -> Tuple[bool, str]:
     """Validates that all geometry vertices are within valid geographic bounds."""

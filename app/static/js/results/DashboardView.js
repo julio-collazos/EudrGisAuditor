@@ -139,7 +139,7 @@ export const DashboardView = {
                         render: cellData => Utils.createStatusPill(cellData)
                     },
                     { data: 'Total Features' },
-                    { data: 'Valid Large Polygons' },
+                    { data: 'Passed Geometry Checks' },
                     { data: 'Features for Review' },
                     { data: 'Small Polygons Found (<4ha)' },
                     { 
