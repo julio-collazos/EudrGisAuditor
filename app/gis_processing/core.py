@@ -10,8 +10,8 @@ class EudrGisQaAssistant:
     EXPECTED_EPSG = "4326"
 
     def __init__(self, input_dir: str, base_output_dir: str,
-                 simplify_geometries: bool = True,
-                 autofix_geometries: bool = True,
+                 simplify_geometries: bool = False,
+                 autofix_geometries: bool = False,
                  identify_candidates: bool = True):
         self.run_date = Path(base_output_dir).name
         self.input_dir = Path(input_dir)
@@ -107,7 +107,7 @@ class EudrGisQaAssistant:
             attribute_summary = validation.summarize_attribute_status([row['attribute_status'] for row in detailed_rows])
             reports.log_to_summary_report(self.summary_report_path, original_name, "PASSED_PRECHECK", 
                                         status, partition_stats, attribute_summary, 
-                                        " ".join(note_parts) or "All features are valid.")
+                                        " ".join(note_parts) or "All features passed geometry checks.")
             
             io.delete_intermediate_components(dataset_path, self.traced_originals_dir, self.input_dir)
 

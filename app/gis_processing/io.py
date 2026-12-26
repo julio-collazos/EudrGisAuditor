@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import shutil
 import csv
 import json
@@ -18,10 +20,16 @@ def inject_traceability_id(dataset_path: Path, output_dir: Path, id_field_name: 
         in_ds = ogr.Open(str(dataset_path), 0)
         if not in_ds: return None
         in_layer = in_ds.GetLayer()
-        driver = ogr.GetDriverByName("GeoJSON" if dataset_path.suffix.lower() == '.geojson' else "ESRI Shapefile")
-        output_path = output_dir / dataset_path.name
-        if output_path.exists():
-            shutil.rmtree(output_path) if output_path.is_dir() else output_path.unlink()
+        # GeoJSON avoids the Shapefile ten-character field-name limit
+        # truncating the traceability ID. Preserve the source CRS for QA.
+        driver = ogr.GetDriverByName("GeoJSON")
+        output_path = output_dir / (dataset_path.name if dataset_path.suffix.lower() == ".geojson" else dataset_path.stem + "_shp.geojson")
+        # Names may collide when two input formats share a stem.
+        base_path = output_path
+        counter = 1
+        while output_path.exists():
+            output_path = base_path.with_name(f"{base_path.stem}_{counter}{base_path.suffix}")
+            counter += 1
         out_ds = driver.CreateDataSource(str(output_path))
         out_layer = out_ds.CreateLayer(in_layer.GetName(), in_layer.GetSpatialRef(), in_layer.GetGeomType())
         in_layer_defn = in_layer.GetLayerDefn()
@@ -30,7 +38,7 @@ def inject_traceability_id(dataset_path: Path, output_dir: Path, id_field_name: 
         for i, in_feature in enumerate(in_layer):
             out_feature = ogr.Feature(out_layer.GetLayerDefn())
             out_feature.SetFrom(in_feature)
-            out_feature.SetField(id_field_name, f"{dataset_path.stem}_{i}")
+            out_feature.SetField(id_field_name, f"{output_path.stem}_{i}")
             out_layer.CreateFeature(out_feature)
         return output_path
     except Exception as e:
@@ -53,11 +61,11 @@ def explode_multipart_features(dataset_path: Path, output_dir: Path, id_field_na
         if exploded_path.exists():
             shutil.rmtree(exploded_path) if exploded_path.is_dir() else exploded_path.unlink()
         out_ds = driver.CreateDataSource(str(exploded_path))
-        out_layer = out_ds.CreateLayer("exploded", in_layer.GetSpatialRef(), ogr.wkbPolygon)
+        out_layer = out_ds.CreateLayer("exploded", in_layer.GetSpatialRef(), ogr.wkbUnknown if dataset_path.suffix.lower() == ".geojson" else in_layer.GetGeomType())
         for i in range(in_layer_defn.GetFieldCount()): out_layer.CreateField(in_layer_defn.GetFieldDefn(i))
         for in_feature in in_layer:
             geom = in_feature.GetGeometryRef()
-            if geom and geom.GetGeometryType() in [ogr.wkbMultiPolygon]:
+            if geom and ogr.GT_Flatten(geom.GetGeometryType()) in [ogr.wkbMultiPolygon]:
                 for i in range(geom.GetGeometryCount()):
                     part = geom.GetGeometryRef(i).Clone()
                     out_feature = ogr.Feature(out_layer.GetLayerDefn())
@@ -66,7 +74,8 @@ def explode_multipart_features(dataset_path: Path, output_dir: Path, id_field_na
                     original_id = in_feature.GetField(id_field_name)
                     out_feature.SetField(id_field_name, f"{original_id}-p{i}")
                     out_layer.CreateFeature(out_feature)
-            elif geom and geom.GetGeometryType() == ogr.wkbPolygon:
+            else:
+                # Preserve all inputs so unsupported or empty features reach QA.
                 out_layer.CreateFeature(in_feature)
         return exploded_path
     except Exception as e:
@@ -101,8 +110,6 @@ def process_unsupported_files(input_dir: Path, unsupported_dir: Path, summary_re
 
 def delete_intermediate_components(processed_path: Path, traced_dir: Path, original_input_dir: Path):
     try:
-        for component in traced_dir.glob(f'{processed_path.stem}.*'):
-            if component.exists(): component.unlink()
         for component in original_input_dir.glob(f'{processed_path.stem}.*'):
             component.unlink()
     except Exception as e:

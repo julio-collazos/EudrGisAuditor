@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import logging
 import shutil
@@ -22,7 +24,10 @@ def get_area_in_hectares(geom: ogr.Geometry) -> Optional[float]:
     if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
         return None
     
-    utm_zone = int((lon + 180) / 6) + 1
+    min_lon, max_lon, min_lat, max_lat = geom.GetEnvelope()
+    if min_lat < -80 or max_lat > 84 or max_lon - min_lon > 6:
+        return None
+    utm_zone = min(60, int((lon + 180) / 6) + 1)
     
     source_srs = osr.SpatialReference()
     source_srs.ImportFromEPSG(4326)
@@ -35,8 +40,10 @@ def get_area_in_hectares(geom: ogr.Geometry) -> Optional[float]:
     try:
         transform = osr.CoordinateTransformation(source_srs, target_srs)
         geom_clone = geom.Clone()
-        geom_clone.Transform(transform)
-        return geom_clone.GetArea() / validation.METERS_SQ_PER_HECTARE
+        if geom_clone.Transform(transform) != 0:
+            return None
+        area = geom_clone.GetArea() / validation.METERS_SQ_PER_HECTARE
+        return area if 0 < area < float("inf") else None
     except RuntimeError:
         return None
 
@@ -53,7 +60,7 @@ def partition_and_process_dataset(ds: ogr.DataSource, dataset_stem: str, valid_d
     driver = ogr.GetDriverByName("GeoJSON")
 
     review_ds = driver.CreateDataSource(str(review_dir / f"{dataset_stem}_review.geojson"))
-    review_layer = review_ds.CreateLayer('review', in_srs, ogr.wkbPolygon)
+    review_layer = review_ds.CreateLayer('review', in_srs, ogr.wkbUnknown)
     for i in range(in_layer_defn.GetFieldCount()):
         review_layer.CreateField(in_layer_defn.GetFieldDefn(i))
     review_layer.CreateField(ogr.FieldDefn("qa_issue", ogr.OFTString))
@@ -67,8 +74,6 @@ def partition_and_process_dataset(ds: ogr.DataSource, dataset_stem: str, valid_d
     valid_layer = valid_ds.CreateLayer('valid', in_srs, ogr.wkbUnknown)
     for i in range(in_layer_defn.GetFieldCount()):
         valid_layer.CreateField(in_layer_defn.GetFieldDefn(i))
-    if 'Area' not in [in_layer_defn.GetFieldDefn(i).GetName() for i in range(in_layer_defn.GetFieldCount())]:
-        valid_layer.CreateField(ogr.FieldDefn('Area', ogr.OFTReal))
 
     for in_feature in in_layer:
         stats['total'] += 1
@@ -76,9 +81,7 @@ def partition_and_process_dataset(ds: ogr.DataSource, dataset_stem: str, valid_d
         qa_id = in_feature.GetField(validation.ID_FIELD_NAME)
         attribute_status = validation.check_optional_properties(in_feature)
         
-        is_valid, reason, action_taken = validate_and_fix_geometry(geom, autofix, simplify)
-        if action_taken == "Auto-fixed":
-            stats['autofixed'] += 1
+        is_valid, reason, action_taken, processed_geom = validate_and_fix_geometry(geom, autofix, simplify)
 
         if not is_valid:
             stats['review'] += 1
@@ -98,7 +101,9 @@ def partition_and_process_dataset(ds: ogr.DataSource, dataset_stem: str, valid_d
             })
             continue
 
-        area_ha = get_area_in_hectares(geom)
+        geom = processed_geom
+        geom_type = ogr.GT_Flatten(geom.GetGeometryType())
+        area_ha = get_area_in_hectares(geom) if geom_type == ogr.wkbPolygon else 0.0
         if area_ha is None:
             stats['review'] += 1
             reason = "Could not calculate area"
@@ -121,9 +126,13 @@ def partition_and_process_dataset(ds: ogr.DataSource, dataset_stem: str, valid_d
         valid_feature.SetFrom(in_feature)
         valid_feature.SetGeometry(geom)
 
-        geom_type = geom.GetGeometryType() & 0x000000ff
+        # Do not recommend conversion of altered or exploded plot parts:
+        # the statutory threshold applies to the whole production plot.
+        if action_taken and "Auto-fixed" in action_taken:
+            stats['autofixed'] += 1
         if (identify_candidates and geom_type == ogr.wkbPolygon and 
-            area_ha < validation.MIN_AREA_HA_FOR_POLYGON):
+            area_ha < validation.MIN_AREA_HA_FOR_POLYGON and
+            not action_taken and "-p" not in qa_id.rsplit("_", 1)[-1]):
             stats['candidates'] += 1
             candidates_layer.CreateFeature(valid_feature)
             
@@ -144,45 +153,57 @@ def partition_and_process_dataset(ds: ogr.DataSource, dataset_stem: str, valid_d
                 'qa_assistant_id': qa_id,
                 'final_status': 'Valid',
                 'action_taken': action_taken or "N/A",
-                'reason_notes': "Valid",
+                'reason_notes': "Geometry checks passed; verify changed boundary against source" if action_taken else "Geometry checks passed",
                 'attribute_status': attribute_status
             })
     
     del review_ds, candidates_ds, valid_ds
     return stats, detailed_rows
 
-def validate_and_fix_geometry(geom, autofix: bool, simplify: bool) -> Tuple[bool, str, Optional[str]]:
-    """Validates and optionally fixes geometry issues."""
-    if not geom or geom.IsEmpty():
-        return False, "Missing or empty geometry", None
-    
-    geom_type = geom.GetGeometryType() & 0x000000ff
-    if geom_type in [ogr.wkbLineString, ogr.wkbMultiLineString]:
-        return False, "Invalid geometry type (LineString)", None
-    
-    if not geom.IsValid():
-        if autofix:
-            fixed_geom = geom.Buffer(0)
-            if fixed_geom and not fixed_geom.IsEmpty() and fixed_geom.IsValid():
-                geom = fixed_geom
-                return True, "Valid", "Auto-fixed"
-            else:
-                return False, "Invalid geometry (unfixable)", None
-        else:
-            return False, "Invalid geometry", None
-    
-    if geom_type == ogr.wkbPolygon and geom.GetGeometryCount() > 1:
-        return False, "Polygon with holes not supported", None
-    
-    valid_verts, reason = validation.validate_geometry_vertices(geom)
-    if not valid_verts:
-        return False, reason, None
-    
-    if simplify and geom_type == ogr.wkbPolygon:
-        geom = geom.SimplifyPreserveTopology(validation.SIMPLIFY_TOLERANCE)
-        return True, "Valid", "Simplified"
-    
-    return True, "Valid", None
+def validate_and_fix_geometry(geom, autofix: bool, simplify: bool) -> Tuple[bool, str, Optional[str], Optional[ogr.Geometry]]:
+    """Return checked geometry; never mutate the input feature."""
+    if geom is None or geom.IsEmpty():
+        return False, "Missing or empty geometry", None, None
+    geom_type = ogr.GT_Flatten(geom.GetGeometryType())
+    if geom_type not in (ogr.wkbPoint, ogr.wkbPolygon):
+        return False, "Unsupported geometry type: " + geom.GetGeometryName(), None, None
+    if geom.GetCoordinateDimension() != 2:
+        return False, "Only two-dimensional coordinates are checked", None, None
+    valid, reason = validation.validate_geometry_vertices(geom)
+    if not valid:
+        return False, reason, None, None
+
+    result = geom.Clone()
+    actions = []
+    try:
+        if not result.IsValid():
+            if not autofix or geom_type != ogr.wkbPolygon:
+                return False, "Invalid geometry", None, None
+            # MakeValid avoids silently discarding parts as Buffer(0) can.
+            result = result.MakeValid()
+            if result is None or result.IsEmpty() or ogr.GT_Flatten(result.GetGeometryType()) != ogr.wkbPolygon:
+                return False, "Repair would split or change geometry type; review manually", None, None
+            actions.append("Auto-fixed")
+        if simplify and geom_type == ogr.wkbPolygon:
+            simplified = result.SimplifyPreserveTopology(validation.SIMPLIFY_TOLERANCE)
+            if simplified is None or simplified.IsEmpty():
+                return False, "Simplification failed", None, None
+            if not result.Equals(simplified):
+                actions.append("Simplified")
+            result = simplified
+        if result.IsEmpty() or not result.IsValid():
+            return False, "Resulting geometry is invalid", None, None
+        if ogr.GT_Flatten(result.GetGeometryType()) != geom_type:
+            return False, "Resulting geometry type changed", None, None
+        if geom_type == ogr.wkbPolygon and result.GetGeometryCount() != 1:
+            return False, "Polygon with holes not supported", None, None
+        valid, reason = validation.validate_geometry_vertices(result)
+        if not valid:
+            return False, reason, None, None
+    except RuntimeError:
+        return False, "Geometry repair or validation failed", None, None
+    return True, "Geometry checks passed", "; ".join(actions) or None, result
+
 
 def batch_convert_candidates_to_points(session_output_dir: Path, qa_ids_to_convert: List[str]) -> Tuple[int, List[str]]:
     """Converts candidate polygons to points in a batch operation."""
@@ -196,12 +217,13 @@ def batch_convert_candidates_to_points(session_output_dir: Path, qa_ids_to_conve
     
     candidates_by_file = {}
     for qa_id in qa_ids_to_convert:
-        original_stem = "_".join(qa_id.split('_')[:-1]).split('-p')[0]
+        original_stem = qa_id.rsplit("_", 1)[0]
         if original_stem not in candidates_by_file:
             candidates_by_file[original_stem] = []
         candidates_by_file[original_stem].append(qa_id)
         
     converted_features = {}
+    found_ids = set()
     for original_stem, ids in candidates_by_file.items():
         candidate_filepath = candidates_dir / f"{original_stem}_candidates.geojson"
         valid_filepath = valid_dir / f"{original_stem}_valid.geojson"
@@ -231,6 +253,7 @@ def batch_convert_candidates_to_points(session_output_dir: Path, qa_ids_to_conve
             for feature in candidates_data.get('features', []):
                 qa_id = feature['properties'].get(validation.ID_FIELD_NAME)
                 if qa_id in ids:
+                    found_ids.add(qa_id)
                     try:
                         polygon_geom = json.dumps(feature['geometry'])
                         geom = ogr.CreateGeometryFromJson(polygon_geom)
@@ -238,14 +261,21 @@ def batch_convert_candidates_to_points(session_output_dir: Path, qa_ids_to_conve
                             failed_ids.append(qa_id)
                             continue
                             
-                        centroid = geom.Centroid()
-                        if not centroid:
+                        area_ha = get_area_in_hectares(geom)
+                        if area_ha is None or not 0 < area_ha < validation.MIN_AREA_HA_FOR_POLYGON:
                             failed_ids.append(qa_id)
                             continue
-                            
-                        feature['geometry'] = json.loads(centroid.ExportToJson())
-                        if 'Area' in feature['properties']:
-                            feature['properties']['Area'] = validation.MIN_AREA_HA_FOR_POLYGON
+                        point = geom.PointOnSurface()
+                        if point is None or point.IsEmpty():
+                            failed_ids.append(qa_id)
+                            continue
+                        point.SetPoint_2D(0, round(point.GetX(), 6), round(point.GetY(), 6))
+                        valid, _, _, point = validate_and_fix_geometry(point, False, False)
+                        if not valid or not geom.Contains(point):
+                            failed_ids.append(qa_id)
+                            continue
+                        feature['geometry'] = json.loads(point.ExportToJson())
+                        feature['properties']['Area'] = area_ha
                         
                         new_point_features.append(feature)
                         candidates_to_remove.append(qa_id)
@@ -307,6 +337,7 @@ def batch_convert_candidates_to_points(session_output_dir: Path, qa_ids_to_conve
                     failed_ids.append(qa_id)
             converted_count -= len(data['new_features'])
             
+    failed_ids = list(dict.fromkeys(failed_ids + [qa_id for qa_id in qa_ids_to_convert if qa_id not in found_ids]))
     detailed_report_data = []
     if detailed_report_path.exists():
         try:

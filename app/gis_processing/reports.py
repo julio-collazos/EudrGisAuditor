@@ -8,7 +8,7 @@ def initialize_reports(summary_path: Path, detailed_path: Path):
         writer = csv.writer(f)
         writer.writerow([
             "Dataset Name", "Initial Status", "Processing Status", "Total Features",
-            "Valid Large Polygons", "Features for Review", "Auto-fixed Features",
+            "Passed Geometry Checks", "Features for Review", "Auto-fixed Features",
             "Small Polygons Found (<4ha)", "Attribute Status", "Reason / Notes"
         ])
     
